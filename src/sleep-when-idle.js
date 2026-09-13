@@ -26,6 +26,7 @@ const q = require('./queue');
 
 const args = process.argv.slice(2);
 const DRY_RUN = args.includes('--dry-run');
+const SKIP_CODEX = args.includes('--no-codex');
 const IDLE_MINUTES = Number(
   (args[args.indexOf('--minutes') + 1] || '').match(/^\d+$/)
     ? args[args.indexOf('--minutes') + 1]
@@ -37,7 +38,51 @@ const CLEAN_POLLS_REQUIRED = 2;
 const COUNTDOWN_SECONDS = 60;
 
 const SESSIONS_DIR = path.join(os.homedir(), '.claude', 'sessions');
+const CODEX_SESSIONS = path.join(os.homedir(), '.codex', 'sessions');
 const stamp = () => new Date().toTimeString().slice(0, 8);
+
+/*
+ * Codex appends to a rollout JSONL per thread while it works, so the newest
+ * write across them is its activity signal — the same idea as Claude Code's
+ * transcript, and it needs no knowledge of how Codex tracks live threads.
+ *
+ * Deliberately not driven by ~/.codex/thread-writer-locks: a lock is written
+ * when a thread opens and not heartbeated, so a crashed session would leave
+ * one behind and hold the machine awake forever. A stale lock with no writes
+ * simply reads as idle here.
+ */
+function newestMtime(dir) {
+  let newest = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      newest = Math.max(newest, newestMtime(full));
+    } else if (e.name.endsWith('.jsonl')) {
+      try {
+        newest = Math.max(newest, fs.statSync(full).mtimeMs);
+      } catch {
+        /* vanished mid-scan */
+      }
+    }
+  }
+  return newest;
+}
+
+function codexStatus() {
+  const newest = newestMtime(CODEX_SESSIONS);
+  if (!newest) return null; // not installed, or never used - nothing to wait on
+
+  const idle = (Date.now() - newest) / 60000;
+  return idle < IDLE_MINUTES
+    ? { name: 'Codex', done: false, label: `working (${idle.toFixed(0)}m quiet)` }
+    : { name: 'Codex', done: true, label: 'idle' };
+}
 
 /* Live sessions, discovered fresh each poll — they come and go. */
 function liveSessions() {
@@ -138,7 +183,9 @@ function sleepPc() {
 
 console.log('ClaudeQue - sleep when idle');
 console.log(
-  `Sleeping once every live session has an empty queue and has been quiet ` +
+  `Sleeping once every live Claude Code session has an empty queue${
+    SKIP_CODEX ? '' : ', and Codex,'
+  } has been quiet ` +
     `for ${IDLE_MINUTES} minutes${DRY_RUN ? ' (DRY RUN - will not sleep)' : ''}.`
 );
 console.log('Close this window or press Ctrl+C to cancel.\n');
@@ -148,12 +195,14 @@ let lastLine = '';
 
 function tick() {
   const live = liveSessions();
+  const codex = SKIP_CODEX ? null : codexStatus();
 
-  if (!live.length) {
-    console.log(`[${stamp()}] No Claude Code sessions running.`);
+  if (!live.length && !codex) {
+    console.log(`[${stamp()}] Nothing running.`);
   }
 
   const results = live.map(statusOf);
+  if (codex) results.push(codex);
   const orphans = orphanQueues(live);
   const line =
     results.map((r) => `${r.name}: ${r.label}`).join(' | ') +

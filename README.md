@@ -194,17 +194,28 @@ Set `CLAUDEQUE_NO_WRAPUP=1` to switch it off.
 ## Sleep when everything is done
 
 Double-click **`SleepWhenIdle.bat`** to put the PC to sleep once every live
-Claude Code session has emptied its queue and gone quiet. Close the window or
-press Ctrl+C to cancel.
+Claude Code session has emptied its queue and **Codex** has finished too. Close
+the window or press Ctrl+C to cancel.
 
 ```bash
-SleepWhenIdle.bat          # 15 minutes of quiet, then sleep
-SleepWhenIdle.bat 30       # wait for 30 minutes of quiet instead
-SleepWhenIdle.bat 15 test  # report only, never sleep
+SleepWhenIdle.bat             # 15 minutes of quiet, then sleep
+SleepWhenIdle.bat 30          # wait for 30 minutes of quiet instead
+SleepWhenIdle.bat 15 test     # report only, never sleep
+SleepWhenIdle.bat 15 nocodex  # watch Claude Code only
 ```
 
 It finds sessions itself — no list to maintain — and re-checks every 30
 seconds, so sessions that start or finish while it runs are picked up.
+
+**Codex** is watched through `~/.codex/sessions`, where it appends a rollout
+JSONL per thread as it works; the newest write across them is its activity
+signal, the same idea as Claude Code's transcript. If `~/.codex` is absent or
+unused it is skipped silently, so this costs nothing on a machine without it.
+
+It deliberately does *not* use `~/.codex/thread-writer-locks`: a lock is
+written when a thread opens and never heartbeated, so a crashed session would
+leave one behind and hold the machine awake indefinitely. A stale lock with no
+writes simply reads as idle.
 
 **An empty queue does not mean finished.** An item is popped *before* it is
 handed to Claude, so a queue reads 0 while the last task is still running. A

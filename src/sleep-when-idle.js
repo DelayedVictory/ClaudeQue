@@ -41,6 +41,19 @@ const SESSIONS_DIR = path.join(os.homedir(), '.claude', 'sessions');
 const CODEX_SESSIONS = path.join(os.homedir(), '.codex', 'sessions');
 const stamp = () => new Date().toTimeString().slice(0, 8);
 
+const STARTED_AT = Date.now();
+
+/* How long this ran for, in the largest units that are not zero. */
+function elapsed() {
+  const total = Math.round((Date.now() - STARTED_AT) / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
 /*
  * Codex appends to a rollout JSONL per thread while it works, so the newest
  * write across them is its activity signal — the same idea as Claude Code's
@@ -228,7 +241,15 @@ function tick() {
   }
 
   clearInterval(timer);
+
+  /*
+   * State the total before anything irreversible happens: once the machine is
+   * asleep nobody is reading the screen, and after it wakes this line is the
+   * only record of how long the wait actually took.
+   */
+  const started = new Date(STARTED_AT).toTimeString().slice(0, 8);
   console.log(`\n[${stamp()}] Everything is finished.`);
+  console.log(`Waited ${elapsed()} (started ${started}, finished ${stamp()}).`);
 
   if (DRY_RUN) {
     console.log('Dry run - not sleeping.');
@@ -244,7 +265,7 @@ function tick() {
       return;
     }
     clearInterval(countdown);
-    console.log('Sleeping now.');
+    console.log(`Sleeping now after ${elapsed()}.`);
     sleepPc();
   }, 10_000);
 }

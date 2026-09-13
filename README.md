@@ -222,6 +222,16 @@ handed to Claude, so a queue reads 0 while the last task is still running. A
 session counts as done only when its queue is empty *and* its transcript has
 been silent for the whole window.
 
+Before it sleeps it prints how long the whole wait took — stated *before*
+anything irreversible happens, because once the machine is asleep nobody is
+reading the screen, and after it wakes that line is the only record:
+
+```
+[07:12:41] Everything is finished.
+Waited 8h 37m (started 22:35:18, finished 07:12:41).
+Sleeping in 60s. Press Ctrl+C to cancel.
+```
+
 That window needs to be generous. On a real run, sessions went quiet for 8–15
 minutes and then resumed — a wrap-up firing, or a long tool call writing
 nothing. Hence 15 minutes by default, **two consecutive clean polls**, and a

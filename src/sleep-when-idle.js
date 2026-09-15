@@ -55,15 +55,72 @@ function elapsed() {
 }
 
 /*
- * Codex appends to a rollout JSONL per thread while it works, so the newest
- * write across them is its activity signal — the same idea as Claude Code's
- * transcript, and it needs no knowledge of how Codex tracks live threads.
+ * Codex writes a rollout JSONL per thread, and marks turn boundaries in it:
+ * `task_started`, then `task_complete` or `turn_aborted`.
+ *
+ * File mtime alone is NOT enough. A turn waiting on a model response writes
+ * nothing for minutes — that is how a machine got slept 17 minutes into an
+ * in-flight turn. An open `task_started` is the signal that survives silence.
  *
  * Deliberately not driven by ~/.codex/thread-writer-locks: a lock is written
- * when a thread opens and not heartbeated, so a crashed session would leave
- * one behind and hold the machine awake forever. A stale lock with no writes
- * simply reads as idle here.
+ * when a thread opens and never heartbeated, so a crashed session would leave
+ * one behind and hold the machine awake forever.
  */
+const TAIL_BYTES = 1 << 20; // 1MB: rollouts reach gigabytes, never read whole
+const TASK_EVENT = /"type":"(task_started|task_complete|turn_aborted)"/g;
+
+/* Last N bytes of a file, as whole lines (the first may be truncated). */
+function tailOf(file, bytes = TAIL_BYTES) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(bytes, size);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+    }
+  }
+}
+
+/* True when the thread's most recent turn marker is an unfinished start. */
+function threadHasOpenTurn(file) {
+  const tail = tailOf(file);
+  let last = null;
+  let m;
+  TASK_EVENT.lastIndex = 0;
+  while ((m = TASK_EVENT.exec(tail)) !== null) last = m[1];
+  return last === 'task_started';
+}
+
+/*
+ * A turn left open by a crashed or killed Codex would otherwise hold the
+ * machine awake indefinitely, so an open turn only counts while Codex is
+ * actually running. Windows-only check; elsewhere the marker stands alone.
+ */
+function codexIsRunning() {
+  if (process.platform !== 'win32') return true;
+  try {
+    const out = require('child_process').execFileSync(
+      'tasklist',
+      ['/FI', 'IMAGENAME eq codex.exe', '/NH'],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    return /codex\.exe/i.test(out);
+  } catch {
+    return true; // cannot tell - assume running rather than sleep too eagerly
+  }
+}
+
 function newestMtime(dir) {
   let newest = 0;
   let entries;
@@ -87,9 +144,43 @@ function newestMtime(dir) {
   return newest;
 }
 
+/* Rollout files touched recently enough to belong to a current session. */
+function recentRollouts(dir, sinceMs, out = []) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) recentRollouts(full, sinceMs, out);
+    else if (e.name.endsWith('.jsonl')) {
+      try {
+        if (fs.statSync(full).mtimeMs >= sinceMs) out.push(full);
+      } catch {
+        /* vanished mid-scan */
+      }
+    }
+  }
+  return out;
+}
+
 function codexStatus() {
   const newest = newestMtime(CODEX_SESSIONS);
   if (!newest) return null; // not installed, or never used - nothing to wait on
+
+  // An open turn beats any amount of silence: a turn waiting on a model
+  // response writes nothing, which is exactly the case mtime gets wrong.
+  const fresh = recentRollouts(CODEX_SESSIONS, Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const openTurns = fresh.filter(threadHasOpenTurn).length;
+  if (openTurns && codexIsRunning()) {
+    return {
+      name: 'Codex',
+      done: false,
+      label: `mid-turn (${openTurns} thread${openTurns === 1 ? '' : 's'} awaiting a response)`,
+    };
+  }
 
   const idle = (Date.now() - newest) / 60000;
   return idle < IDLE_MINUTES

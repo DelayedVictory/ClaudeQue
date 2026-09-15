@@ -207,15 +207,23 @@ SleepWhenIdle.bat 15 nocodex  # watch Claude Code only
 It finds sessions itself — no list to maintain — and re-checks every 30
 seconds, so sessions that start or finish while it runs are picked up.
 
-**Codex** is watched through `~/.codex/sessions`, where it appends a rollout
-JSONL per thread as it works; the newest write across them is its activity
-signal, the same idea as Claude Code's transcript. If `~/.codex` is absent or
-unused it is skipped silently, so this costs nothing on a machine without it.
+**Codex** is watched through `~/.codex/sessions`, where it writes a rollout
+JSONL per thread and marks turn boundaries in it: `task_started`, then
+`task_complete` or `turn_aborted`. A thread whose latest marker is an
+unfinished `task_started` counts as busy.
 
-It deliberately does *not* use `~/.codex/thread-writer-locks`: a lock is
-written when a thread opens and never heartbeated, so a crashed session would
-leave one behind and hold the machine awake indefinitely. A stale lock with no
-writes simply reads as idle.
+File timestamps alone are **not** enough, and relying on them caused a real
+failure: a turn waiting on a model response writes nothing, so a machine was
+slept 17 minutes into an in-flight turn. An open `task_started` survives that
+silence; mtime does not.
+
+A turn left open by a crashed Codex would hold the machine awake forever, so an
+open marker only counts while `codex.exe` is actually running.
+
+If `~/.codex` is absent or unused it is skipped silently, so this costs nothing
+on a machine without it. It deliberately does *not* use
+`~/.codex/thread-writer-locks`: a lock is written when a thread opens and never
+heartbeated, so a stale one would block sleep indefinitely.
 
 **An empty queue does not mean finished.** An item is popped *before* it is
 handed to Claude, so a queue reads 0 while the last task is still running. A

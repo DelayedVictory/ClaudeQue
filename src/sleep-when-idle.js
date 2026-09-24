@@ -23,6 +23,7 @@ const path = require('path');
 const { execFile } = require('child_process');
 
 const q = require('./queue');
+const { TranscriptActivity } = require('./claude-activity');
 
 const args = process.argv.slice(2);
 const DRY_RUN = args.includes('--dry-run');
@@ -188,29 +189,34 @@ function codexStatus() {
     : { name: 'Codex', done: true, label: 'idle' };
 }
 
-/* Live sessions, discovered fresh each poll — they come and go. */
+/*
+ * Live sessions, discovered fresh each poll — they come and go. Claude Code
+ * writes one file per running process naming its session, folder and start
+ * time; the start time bounds which background work can still be running,
+ * since anything launched before a restart died with the old process.
+ */
 function liveSessions() {
+  const bySession = new Map();
+  let files = [];
   try {
-    return [
-      ...new Set(
-        fs
-          .readdirSync(SESSIONS_DIR)
-          .filter((f) => f.endsWith('.json'))
-          .map((f) => {
-            try {
-              return JSON.parse(
-                fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8')
-              ).cwd;
-            } catch {
-              return null;
-            }
-          })
-          .filter(Boolean)
-      ),
-    ];
+    files = fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith('.json'));
   } catch {
     return [];
   }
+  for (const f of files) {
+    try {
+      const s = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, f), 'utf8'));
+      if (!s.cwd || !s.sessionId) continue;
+      const seen = bySession.get(s.sessionId);
+      // A resumed session can briefly have two process files; keep the newer.
+      if (!seen || (s.startedAt || 0) > seen.startedAt) {
+        bySession.set(s.sessionId, { cwd: s.cwd, sessionId: s.sessionId, startedAt: s.startedAt || 0 });
+      }
+    } catch {
+      /* half-written or unreadable - skip this poll */
+    }
+  }
+  return [...bySession.values()];
 }
 
 /*
@@ -218,31 +224,55 @@ function liveSessions() {
  * replacing : \ / and . with a dash. The dot matters — without it, worktree
  * paths under .claude never resolve and the session looks permanently idle.
  */
-function idleMinutes(cwd) {
-  const dir = path.join(
-    os.homedir(),
-    '.claude',
-    'projects',
-    cwd.replace(/[:\\/.]/g, '-')
-  );
-  let newest = 0;
+const PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
+const projectDir = (cwd) => path.join(PROJECTS_DIR, cwd.replace(/[:\\/.]/g, '-'));
+
+function transcriptOf(session) {
+  const direct = path.join(projectDir(session.cwd), `${session.sessionId}.jsonl`);
+  if (fs.existsSync(direct)) return direct;
+  // The folder it started in is usually right, but fall back to a search.
   try {
-    for (const f of fs.readdirSync(dir)) {
-      if (!f.endsWith('.jsonl')) continue;
-      const t = fs.statSync(path.join(dir, f)).mtimeMs;
-      if (t > newest) newest = t;
+    for (const d of fs.readdirSync(PROJECTS_DIR)) {
+      const p = path.join(PROJECTS_DIR, d, `${session.sessionId}.jsonl`);
+      if (fs.existsSync(p)) return p;
     }
+  } catch {
+    /* no projects dir */
+  }
+  return null;
+}
+
+/* One tracker per session, kept across polls so each only reads what's new. */
+const trackers = new Map();
+
+function activityOf(session) {
+  let t = trackers.get(session.sessionId);
+  if (!t) {
+    const file = transcriptOf(session);
+    if (!file) return null;
+    t = new TranscriptActivity(file);
+    trackers.set(session.sessionId, t);
+  }
+  t.read();
+  return t.status({ since: session.startedAt });
+}
+
+function minutesSince(ms) {
+  return Math.max(0, Math.round((Date.now() - ms) / 60000));
+}
+
+function quietMinutes(file) {
+  try {
+    return (Date.now() - fs.statSync(file).mtimeMs) / 60000;
   } catch {
     return Infinity;
   }
-  return newest ? (Date.now() - newest) / 60000 : Infinity;
 }
 
-function statusOf(cwd) {
+function statusOf(session, name) {
+  const { cwd } = session;
   const state = q.load(cwd);
   const waiting = state.items.length;
-  const idle = idleMinutes(cwd);
-  const name = path.basename(cwd);
 
   // A paused queue with work in it will never drain on its own. Sleeping would
   // strand it, so treat it as a blocker and say why rather than waiting mutely.
@@ -250,6 +280,31 @@ function statusOf(cwd) {
     return { name, done: false, blocked: true, label: `PAUSED, ${waiting} held` };
   }
   if (waiting) return { name, done: false, label: `${waiting} queued` };
+
+  /*
+   * Background work beats any amount of silence. A session that ended its
+   * turn to wait on a build writes nothing until the build reports back, so
+   * without this it reads as idle — which is how a PC got slept 19 minutes
+   * into a one-hour soak test.
+   */
+  const act = activityOf(session);
+  if (act && act.tasks.length) {
+    const oldest = act.tasks.reduce((a, b) => (a.at <= b.at ? a : b));
+    const more = act.tasks.length > 1 ? ` +${act.tasks.length - 1} more` : '';
+    return {
+      name,
+      done: false,
+      label: `waiting on "${oldest.label}" (${minutesSince(oldest.at)}m)${more}`,
+    };
+  }
+  if (act && act.wakeupAt) {
+    const mins = Math.max(1, Math.round((act.wakeupAt - Date.now()) / 60000));
+    return { name, done: false, label: `wakeup scheduled in ${mins}m` };
+  }
+
+  // Last resort for a turn still in progress: the transcript going quiet.
+  const file = trackers.get(session.sessionId) && trackers.get(session.sessionId).file;
+  const idle = file ? quietMinutes(file) : Infinity;
   if (idle < IDLE_MINUTES) {
     return { name, done: false, label: `working (${idle.toFixed(0)}m quiet)` };
   }
@@ -297,6 +352,19 @@ console.log('Close this window or press Ctrl+C to cancel.\n');
 let cleanPolls = 0;
 let lastLine = '';
 
+/* Folder name, disambiguated when two sessions share a folder. */
+function namesFor(sessions) {
+  const counts = {};
+  for (const s of sessions) {
+    const n = path.basename(s.cwd);
+    counts[n] = (counts[n] || 0) + 1;
+  }
+  return sessions.map((s) => {
+    const n = path.basename(s.cwd);
+    return counts[n] > 1 ? `${n} (${s.sessionId.slice(0, 4)})` : n;
+  });
+}
+
 function tick() {
   const live = liveSessions();
   const codex = SKIP_CODEX ? null : codexStatus();
@@ -305,9 +373,10 @@ function tick() {
     console.log(`[${stamp()}] Nothing running.`);
   }
 
-  const results = live.map(statusOf);
+  const names = namesFor(live);
+  const results = live.map((s, i) => statusOf(s, names[i]));
   if (codex) results.push(codex);
-  const orphans = orphanQueues(live);
+  const orphans = orphanQueues([...new Set(live.map((s) => s.cwd))]);
   const line =
     results.map((r) => `${r.name}: ${r.label}`).join(' | ') +
     orphans.map((o) => ` | ${path.basename(o.cwd)}: ${o.n} queued, NO SESSION`).join('');

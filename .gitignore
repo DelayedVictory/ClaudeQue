@@ -4,3 +4,4 @@
 # Test scratch
 .testcwd/
 .installhome/
+.activitytest/

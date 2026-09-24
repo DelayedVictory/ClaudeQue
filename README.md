@@ -226,9 +226,42 @@ on a machine without it. It deliberately does *not* use
 heartbeated, so a stale one would block sleep indefinitely.
 
 **An empty queue does not mean finished.** An item is popped *before* it is
-handed to Claude, so a queue reads 0 while the last task is still running. A
-session counts as done only when its queue is empty *and* its transcript has
-been silent for the whole window.
+handed to Claude, so a queue reads 0 while the last task is still running.
+
+**Nor does silence.** A session often ends its turn to *wait* — on a
+background build, a background subagent, a monitor, or a scheduled wakeup —
+and none of those write to the transcript while they run. A build piped through
+`Select-Object -Last 4` writes nothing at all until it finishes. Treating that
+silence as idle slept a PC 19 minutes into a one-hour soak test.
+
+So each session's transcript is read for work it is still waiting on. The
+transcript records both ends of every background job: the launch, and a
+`<task-notification>` when it finishes. Anything launched and not yet reported
+back counts as busy, however quiet the session is:
+
+```
+exciting-shtern-8395c0: waiting on "Build the fix and run gui_stale plus all tests" (5m)
+```
+
+Details that matter, each learned from real transcripts:
+
+- A completion is recorded in four shapes — a queue entry the moment the task
+  ends, an attachment if it lands mid-turn, a removal, and a user message only
+  if it arrives while idle. Reading just the last one misses every task that
+  finished mid-turn.
+- Monitor *events* arrive as notifications with no status; they are progress,
+  not an ending.
+- Everything is matched by structure — a real tool call, its real result, a
+  real notification — never by searching text. A session that merely prints
+  those strings (grepping a transcript, say) must not look busy forever, and
+  quoted text must not end real work either.
+- Work launched before a session's process started died with it, and anything
+  older than 12 hours is presumed dead. Neither holds the machine awake.
+- Transcripts reach gigabytes, so each is read once and then only what is
+  appended.
+
+Only once nothing is pending does the quiet window apply, as a last resort for
+a turn still in progress.
 
 Before it sleeps it prints how long the whole wait took — stated *before*
 anything irreversible happens, because once the machine is asleep nobody is
@@ -361,8 +394,10 @@ Tested, not assumed:
 | `src/hook.js` | All three hook modes, and the CLI |
 | `src/queue.js` | Queue state. Atomic writes. |
 | `src/sleep-when-idle.js` | Sleeps the PC once every session is done; `SleepWhenIdle.bat` runs it |
+| `src/claude-activity.js` | Reads a transcript for background work a session is still waiting on |
 | `src/test.js` | Engine tests |
 | `src/install.test.js` | Installer tests — that it never clobbers foreign config |
+| `src/activity.test.js` | Background-work detection, built from real transcript records |
 
 ```bash
 npm test

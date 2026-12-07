@@ -187,7 +187,7 @@ function handleEnqueue(payload, cwd) {
   if (!texts.length) emit(null);
 
   const wasEmpty = q.load(cwd).items.length === 0;
-  for (const text of texts) q.add(cwd, text);
+  for (const text of texts) q.add(cwd, text, { session: payload.session_id });
   const n = q.load(cwd).items.length;
 
   /*
@@ -332,6 +332,25 @@ function handleStop(payload, cwd) {
     emit({});
   }
 
+  /*
+   * Each item goes back to the session that queued it (see q.add): several
+   * sessions can share one folder, and a task queued in one must not reach
+   * another. A run belongs to the session that took its last item, so another
+   * session's stop neither takes the wrap-up nor ends the run's count.
+   */
+  const me = payload.session_id || null;
+  const mineAt = state.items.findIndex((it) => q.isFor(it, me));
+  const runIsMine = !state.lastSession || !me || state.lastSession === me;
+  if (!state.paused && mineAt === -1 && (before > 0 || !runIsMine)) {
+    q.log(cwd, {
+      event: 'stop',
+      session: me,
+      action: before > 0 ? 'none-for-this-session' : 'another-sessions-run',
+      queueLen: before,
+    });
+    emit({});
+  }
+
   if (state.paused || before === 0) {
     /*
      * A run just finished. Ask once whether anything should follow it.
@@ -365,11 +384,12 @@ function handleStop(payload, cwd) {
     emit({}); // let Claude stop normally
   }
 
-  const item = state.items.shift();
+  const [item] = state.items.splice(mineAt, 1);
   state.consecutiveBlocks += 1;
   state.lastTurnKey = turnKey;
   state.lastPopAt = Date.now();
   state.lastItem = item.text;
+  state.lastSession = me;
   // Only real work re-arms the wrap-up; tasks a wrap-up produced do not, or
   // each round of follow-ups would trigger another round.
   if (!item.fromWrapUp) state.wrapUpDone = false;
@@ -676,7 +696,7 @@ function handleCli(mode, cwd, argv) {
       console.log('Already at the front of the queue - nothing to do.');
       return;
     }
-    q.add(cwd, state.lastItem, { front: true, resumed: true });
+    q.add(cwd, state.lastItem, { front: true, resumed: true, session: state.lastSession });
     console.log(`Requeued at the front: ${preview(state.lastItem)}`);
     console.log('Marked as resumed - Claude will check what was already done first.');
     console.log(`${q.load(cwd).items.length} now waiting.`);
@@ -790,7 +810,9 @@ function handleCli(mode, cwd, argv) {
       return;
     }
     const wasEmpty = state.items.length === 0;
-    q.add(cwd, text, { fromWrapUp });
+    // Run by Claude in a session, the queue knows which one (see q.add); from a
+    // terminal it doesn't, and the item goes to whichever session stops first.
+    q.add(cwd, text, { fromWrapUp, session: process.env.CLAUDE_CODE_SESSION_ID });
     console.log(`Queued #${state.items.length + 1}: ${preview(text)}`);
 
     /*

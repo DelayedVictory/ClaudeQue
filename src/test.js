@@ -151,6 +151,32 @@ check(
   true
 );
 
+// Items go back to the session that queued them: forks of one conversation
+// share a folder, and one's task must not reach another.
+q.clear(CWD);
+q.add(CWD, 'mahjong task', { session: 's2' });
+q.add(CWD, 'anyone task');
+q.add(CWD, 'nonogram task', { session: 's1' });
+check('a session skips another session\'s item for one nobody owns',
+  JSON.parse(stop({ last_assistant_message: 'o1' })).reason.includes('anyone task'), true);
+check('  then takes its own',
+  JSON.parse(stop({ last_assistant_message: 'o2' })).reason.includes('nonogram task'), true);
+check('  and stops while only another session\'s item waits', stop({ last_assistant_message: 'o3' }), '{}');
+check('  which stays queued', q.load(CWD).items.map((it) => it.text), ['mahjong task']);
+check('  until its own session stops',
+  JSON.parse(stop({ session_id: 's2', last_assistant_message: 'o4' })).reason.includes('mahjong task'), true);
+check('the run\'s wrap-up is not handed to another session', stop({ last_assistant_message: 'o5' }), '{}');
+check('  but to the session that ran it',
+  JSON.parse(stop({ session_id: 's2', last_assistant_message: 'o6' })).reason.includes('queue is now empty'), true);
+check('the CLI records the session it runs in', (() => {
+  q.clear(CWD);
+  spawnSync(process.execPath, [HOOK, 'add', 'from a session'], {
+    cwd: CWD, encoding: 'utf8', env: { ...process.env, CLAUDE_CODE_SESSION_ID: 's9' },
+  });
+  return (q.load(CWD).items[0] || {}).session;
+})(), 's9');
+q.clear(CWD);
+
 // ---------------------------------------------------------------- enqueue
 
 function enqueue(prompt) {

@@ -29,6 +29,8 @@ function emptyState() {
     // has left the queue, so it cannot otherwise be named — and the last item
     // of a run has nothing after it to report instead.
     lastItem: null,
+    // The session that took the last item: only it gets the run's wrap-up.
+    lastSession: null,
     // One end-of-run wrap-up per run; see handleStop.
     wrapUpDone: false,
   };
@@ -140,6 +142,7 @@ function load(cwd) {
       lastTurnKey: parsed.lastTurnKey || null,
       lastPopAt: parsed.lastPopAt || 0,
       lastItem: parsed.lastItem || null,
+      lastSession: parsed.lastSession || null,
       wrapUpDone: !!parsed.wrapUpDone,
     };
   } catch {
@@ -173,6 +176,11 @@ function log(cwd, entry) {
   }
 }
 
+/* Whether an item is for this session: its own, or one no session owns. */
+function isFor(item, session) {
+  return !item.session || !session || item.session === session;
+}
+
 function newId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -183,11 +191,19 @@ function newId() {
  * may be much later — Claude is told to check what was already done rather
  * than starting over.
  */
-function add(cwd, text, { front = false, resumed = false, fromWrapUp = false } = {}) {
+/*
+ * `session` is the Claude Code session that queued the item, and the only one
+ * it is delivered to. Several sessions can share one folder (forks of one
+ * conversation, each kept for its own work), and a task queued in one must not
+ * be handed to another. An item without one (queued from a terminal, or before
+ * items carried it) goes to whichever session stops first.
+ */
+function add(cwd, text, { front = false, resumed = false, fromWrapUp = false, session = null } = {}) {
   const trimmed = String(text || '').trim();
   if (!trimmed) return null;
   const state = load(cwd);
   const item = { id: newId(), text: trimmed, addedAt: new Date().toISOString() };
+  if (session) item.session = String(session);
   if (resumed) item.resumed = true;
   // Marks follow-up work a wrap-up produced, so it cannot trigger another one.
   if (fromWrapUp) item.fromWrapUp = true;
@@ -254,6 +270,7 @@ module.exports = {
   load,
   save,
   log,
+  isFor,
   add,
   remove,
   update,
